@@ -1,17 +1,33 @@
 package com.example.interfazfx;
 
+import java.io.File;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import javafx.fxml.FXML;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextField;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
-import java.io.File;
 
 public class HelloController {
-    @FXML private Label welcomeText;
-    @FXML private TextField passwordField; // Para recoger la contraseña de la interfaz
 
-    private File archivoSeleccionado; // Guarda el archivo que elija el usuario
+    @FXML
+    private Label welcomeText;
+
+    @FXML
+    private TextField passwordField;
+
+    private File archivoSeleccionado;
+    private KeyPair parClavesTemporal;
+
+    private KeyPair getParClavesTemporal() throws Exception {
+        if (parClavesTemporal == null) {
+            KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+            gen.initialize(2048);
+            parClavesTemporal = gen.generateKeyPair();
+        }
+        return parClavesTemporal;
+    }
 
     @FXML
     protected void onSeleccionarArchivo() {
@@ -25,28 +41,39 @@ public class HelloController {
 
     @FXML
     protected void onEncrypt() {
-        if (archivoSeleccionado == null || passwordField.getText().isEmpty()) {
-            welcomeText.setText("Error: Selecciona un archivo y escribe la contraseña.");
+        if (archivoSeleccionado == null) {
+            welcomeText.setText("Error: Selecciona un archivo primero.");
             return;
         }
         try {
-            welcomeText.setText("Cifrando y conectando a MySQL...");
-            encrypt.encryptFlow(archivoSeleccionado, passwordField.getText());
-            welcomeText.setText("¡Cifrado completado con éxito!");
+            KeyPair claves = getParClavesTemporal();
+            byte[] claveEnvuelta = encrypt.encryptFlow(archivoSeleccionado, claves.getPublic());
+
+            File carpeta = new File(System.getProperty("user.home"), "CarpetaSegura");
+            File archivoCifrado = new File(carpeta, archivoSeleccionado.getName() + ".enc");
+
+            boolean subido = RedManager.subirArchivo(archivoCifrado, claveEnvuelta);
+            if (subido) {
+                welcomeText.setText("Cifrado y subido OK: " + archivoCifrado.getName());
+            } else {
+                welcomeText.setText("Cifrado local OK, pero falló la subida al servidor.");
+            }
         } catch (Exception e) {
-            welcomeText.setText("Error crítico: " + e.getMessage());
+            welcomeText.setText("Error: " + e.getMessage());
         }
     }
 
     @FXML
     protected void onDecrypt() {
-        if (archivoSeleccionado == null || passwordField.getText().isEmpty()) {
-            welcomeText.setText("Error: Selecciona el archivo .enc y escribe la contraseña.");
+        if (archivoSeleccionado == null) {
+            welcomeText.setText("Error: Selecciona el archivo .enc.");
             return;
         }
         try {
-            welcomeText.setText("Descifrando desde MySQL...");
-            // Autogenera un nombre para el archivo recuperado
+            KeyPair claves = getParClavesTemporal();
+            byte[] claveEnvueltaPrueba = encrypt.encryptFlow(archivoSeleccionado, claves.getPublic());
+            String claveEnvueltaB64 = java.util.Base64.getEncoder().encodeToString(claveEnvueltaPrueba);
+
             File carpeta = new File(System.getProperty("user.home"), "CarpetaSegura");
             if (!carpeta.exists()) {
                 carpeta.mkdirs();
@@ -55,11 +82,10 @@ public class HelloController {
             String nombreLimpio = archivoSeleccionado.getName().replace(".enc", "");
             File archivoDescifrado = new File(carpeta, "recuperado_" + nombreLimpio);
 
-            decrypt.decryptFlow(archivoSeleccionado, passwordField.getText(), archivoDescifrado);
-            welcomeText.setText("¡Descifrado con éxito! Guardado como: " + archivoDescifrado.getName());
+            decrypt.decryptFlow(archivoSeleccionado, claveEnvueltaB64, claves.getPrivate(), archivoDescifrado);
+            welcomeText.setText("Descifrado OK: " + archivoDescifrado.getName());
         } catch (Exception e) {
-            welcomeText.setText("Error al descifrar. ¿Es correcta la contraseña?");
-            welcomeText.setText(e.getMessage());
+            welcomeText.setText("Error al descifrar: " + e.getMessage());
         }
     }
 }
