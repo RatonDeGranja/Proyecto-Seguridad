@@ -1,37 +1,43 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
-<?import javafx.geometry.*?>
-<?import javafx.scene.control.*?>
-<?import javafx.scene.layout.*?>
+<?import javafx.geometry.Insets?>
+<?import javafx.scene.control.Button?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.ListView?>
+<?import javafx.scene.control.PasswordField?>
+<?import javafx.scene.control.TextField?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.VBox?>
 
-<VBox alignment="CENTER" prefHeight="511.0" prefWidth="565.0" spacing="20.0" xmlns="http://javafx.com/javafx/17.0.12" xmlns:fx="http://javafx.com/fxml/1" fx:controller="com.example.interfazfx.HelloController">
+<VBox alignment="TOP_CENTER" prefHeight="520.0" prefWidth="480.0" spacing="14.0"
+      xmlns="http://javafx.com/javafx/17.0.12" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.example.interfazfx.HelloController">
     <padding>
-        <Insets bottom="20.0" left="20.0" right="20.0" top="20.0" />
+        <Insets bottom="24.0" left="28.0" right="28.0" top="28.0"/>
     </padding>
 
-    <!-- Botón vital para abrir el explorador de Windows/Linux y elegir el archivo -->
-    <Button mnemonicParsing="false" onAction="#onSeleccionarArchivo" text="1. Elegir Archivo Multimedia..." />
+    <Label style="-fx-font-size: 20px; -fx-font-weight: bold;" text="Acceso seguro"/>
 
-    <!-- Cajas de texto con marca de agua (promptText) y campo seguro para la clave -->
-    <TextField promptText="Usuario (Opcional en esta fase)" maxWidth="200.0" />
-    <PasswordField fx:id="passwordField" promptText="Contraseña" maxWidth="200.0" />
+    <VBox fx:id="authenticationPane" alignment="CENTER" spacing="12.0">
+        <Label text="La contraseña de acceso se envía al servidor."/>
+        <TextField fx:id="usernameField" maxWidth="300.0" promptText="Usuario"/>
+        <PasswordField fx:id="accessPasswordField" maxWidth="300.0"
+                       promptText="Contraseña de acceso (servidor)"/>
+        <Label text="La contraseña de datos solo protege tu clave privada en este dispositivo."
+               wrapText="true"/>
+        <PasswordField fx:id="dataPasswordField" maxWidth="300.0"
+                       promptText="Contraseña de datos (solo local)"/>
+        <HBox alignment="CENTER" spacing="12.0">
+            <Button fx:id="loginButton" onAction="#onLogin" text="Iniciar sesión"/>
+            <Button fx:id="registerButton" onAction="#onRegister" text="Registrarse"/>
+        </HBox>
+    </VBox>
 
-    <SplitPane dividerPositions="0.5" prefHeight="52.0" prefWidth="525.0">
-        <items>
-            <AnchorPane minHeight="0.0" minWidth="0.0" prefHeight="160.0" prefWidth="100.0">
-                <children>
-                    <Button layoutX="86.0" layoutY="14.0" mnemonicParsing="false" onAction="#onEncrypt" prefHeight="25.0" prefWidth="97.0" text="Encriptar" />
-                </children>
-            </AnchorPane>
-            <AnchorPane minHeight="0.0" minWidth="0.0" prefHeight="160.0" prefWidth="100.0">
-                <children>
-                    <!-- Añadido el onAction que le faltaba a este botón -->
-                    <Button alignment="CENTER" layoutX="63.0" layoutY="14.0" mnemonicParsing="false" onAction="#onDecrypt" prefHeight="25.0" prefWidth="119.0" text="Desencriptar" />
-                </children>
-            </AnchorPane>
-        </items>
-    </SplitPane>
+    <VBox fx:id="sessionPane" alignment="CENTER" spacing="10.0" visible="false" managed="false">
+        <Label style="-fx-font-size: 16px; -fx-font-weight: bold;" text="Archivos subidos"/>
+        <ListView fx:id="uploadedFilesList" prefHeight="300.0" prefWidth="400.0"/>
+        <Button onAction="#onLogout" text="Cerrar sesión"/>
+    </VBox>
 
-    <!-- Texto inferior donde saldrán los avisos de éxito o error -->
-    <Label fx:id="welcomeText" text="Esperando acción..." />
+    <Label fx:id="statusLabel" text="Introduce tus credenciales." wrapText="true"/>
 </VBox>
