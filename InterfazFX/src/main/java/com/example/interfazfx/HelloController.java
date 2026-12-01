@@ -38,7 +38,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Stream;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 
@@ -46,8 +48,6 @@ public class HelloController {
     private static final URI SERVER_URI = URI.create("http://localhost:8080/");
     private static final Path SECURE_DIRECTORY =
             Path.of(System.getProperty("user.home"), "CarpetaSegura");
-    private static final Path PRIVATE_KEY_FILE = SECURE_DIRECTORY.resolve("privada.enc");
-    private static final Path PUBLIC_KEY_FILE = SECURE_DIRECTORY.resolve("publica.key");
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
@@ -72,6 +72,7 @@ public class HelloController {
     private String jwtToken;
     private PrivateKey privateKey;
     private PublicKey publicKey;
+    private Path currentUserSecureDirectory;
     private File localFileToUpload;
     private final List<UploadedFileItem> uploadedFiles = new ArrayList<>();
 
@@ -125,6 +126,13 @@ public class HelloController {
                 return;
             }
 
+            try {
+                initializeCurrentUserPaths(username);
+                purgeSecureDirectoryExcept(currentUserSecureDirectory);
+            } catch (IOException e) {
+                statusLabel.setText("Sesión iniciada, pero no se pudo limpiar CarpetaSegura: " + e.getMessage());
+            }
+
             jwtToken = result.token;
             privateKey = result.privateKey;
             publicKey = result.publicKey;
@@ -172,9 +180,11 @@ public class HelloController {
 
         postJson("registrar", body, null);
 
-        Files.createDirectories(SECURE_DIRECTORY);
-        PrivateKeyStorage.save(keyPair.getPrivate(), dataPassword, PRIVATE_KEY_FILE);
-        Files.write(PUBLIC_KEY_FILE, keyPair.getPublic().getEncoded());
+        Path userPrivateKeyPath = userPrivateKeyFile(username);
+        Path userPublicKeyPath = userPublicKeyFile(username);
+        Files.createDirectories(userPrivateKeyPath.getParent());
+        PrivateKeyStorage.save(keyPair.getPrivate(), dataPassword, userPrivateKeyPath);
+        Files.write(userPublicKeyPath, keyPair.getPublic().getEncoded());
     }
 
     private static AuthResult login(String username, String accessPassword, char[] dataPassword)
@@ -196,9 +206,12 @@ public class HelloController {
         PrivateKey localPrivateKey = null;
         String localKeyMessage = null;
 
-        if (Files.exists(PRIVATE_KEY_FILE)) {
+        Path userPrivateKeyPath = userPrivateKeyFile(username);
+        Path userPublicKeyPath = userPublicKeyFile(username);
+
+        if (Files.exists(userPrivateKeyPath)) {
             try {
-                localPrivateKey = PrivateKeyStorage.load(dataPassword, PRIVATE_KEY_FILE);
+                localPrivateKey = PrivateKeyStorage.load(dataPassword, userPrivateKeyPath);
             } catch (GeneralSecurityException | IOException e) {
                 localKeyMessage = "no se pudo desbloquear la clave privada local: " + e.getMessage();
             }
@@ -208,9 +221,9 @@ public class HelloController {
             try {
                 byte[] encryptedPrivate = Base64.getDecoder().decode(encryptedPrivateKeyB64);
                 localPrivateKey = PrivateKeyStorage.decryptPrivateKey(encryptedPrivate, dataPassword);
-                Files.createDirectories(SECURE_DIRECTORY);
-                Files.write(PUBLIC_KEY_FILE, sessionPublicKey.getEncoded());
-                Files.write(PRIVATE_KEY_FILE, Base64.getDecoder().decode(encryptedPrivateKeyB64));
+                Files.createDirectories(userPrivateKeyPath.getParent());
+                Files.write(userPublicKeyPath, sessionPublicKey.getEncoded());
+                Files.write(userPrivateKeyPath, Base64.getDecoder().decode(encryptedPrivateKeyB64));
                 localKeyMessage = "clave privada recuperada desde el servidor.";
             } catch (Exception e) {
                 localKeyMessage = "no se pudo desbloquear la clave privada del servidor: " + e.getMessage();
@@ -312,6 +325,7 @@ public class HelloController {
         jwtToken = null;
         privateKey = null;
         publicKey = null;
+        currentUserSecureDirectory = null;
         localFileToUpload = null;
         selectedFileLabel.setText("Ningún archivo seleccionado.");
         shareWithField.clear();
@@ -350,6 +364,10 @@ public class HelloController {
             statusLabel.setText("No hay clave pública de sesión disponible.");
             return;
         }
+        if (currentUserSecureDirectory == null) {
+            statusLabel.setText("No se ha inicializado el directorio seguro del usuario.");
+            return;
+        }
 
         setSessionBusy(true);
         statusLabel.setText("Cifrando y subiendo archivo...");
@@ -357,11 +375,11 @@ public class HelloController {
         Task<UploadedFileItem> task = new Task<>() {
             @Override
             protected UploadedFileItem call() throws Exception {
-                byte[] wrappedKey = encrypt.encryptFlow(localFileToUpload, publicKey);
+                byte[] wrappedKey = encrypt.encryptFlow(localFileToUpload, publicKey, currentUserSecureDirectory.toFile());
                 String wrappedKeyB64 = Base64.getEncoder().encodeToString(wrappedKey);
                 Arrays.fill(wrappedKey, (byte) 0);
 
-                File encryptedFile = SECURE_DIRECTORY.resolve(localFileToUpload.getName() + ".enc").toFile();
+                File encryptedFile = currentUserSecureDirectory.resolve(localFileToUpload.getName() + ".enc").toFile();
                 JsonObject response = uploadEncryptedFile(encryptedFile, wrappedKeyB64, jwtToken);
 
                 JsonElement idEl = response.get("id_archivo");
@@ -402,6 +420,10 @@ public class HelloController {
             statusLabel.setText("No hay clave privada desbloqueada en esta sesión.");
             return;
         }
+        if (currentUserSecureDirectory == null) {
+            statusLabel.setText("No se ha inicializado el directorio seguro del usuario.");
+            return;
+        }
 
         setSessionBusy(true);
         statusLabel.setText("Descargando y descifrando archivo...");
@@ -416,17 +438,17 @@ public class HelloController {
                     throw new IOException("Respuesta inválida de /bajar: faltan ruta o clave.");
                 }
 
-                Files.createDirectories(SECURE_DIRECTORY);
+                Files.createDirectories(currentUserSecureDirectory);
                 String encryptedName = selected.nombreArchivo.endsWith(".enc")
                         ? selected.nombreArchivo
                         : selected.nombreArchivo + ".enc";
-                Path encryptedPath = SECURE_DIRECTORY.resolve(encryptedName);
+                Path encryptedPath = currentUserSecureDirectory.resolve(encryptedName);
                 downloadBinary(downloadUrl, encryptedPath, jwtToken);
 
                 String outputName = selected.nombreArchivo.endsWith(".enc")
                         ? selected.nombreArchivo.substring(0, selected.nombreArchivo.length() - 4)
                         : "descifrado_" + selected.nombreArchivo;
-                File outputFile = SECURE_DIRECTORY.resolve(outputName).toFile();
+                File outputFile = currentUserSecureDirectory.resolve(outputName).toFile();
 
                 return decrypt.decryptFlow(encryptedPath.toFile(), wrappedKey, privateKey, outputFile);
             }
@@ -548,6 +570,66 @@ public class HelloController {
     private static URI resolvePath(String path) {
         String normalized = path.startsWith("/") ? path.substring(1) : path;
         return SERVER_URI.resolve(normalized);
+    }
+
+    private static String sanitizeUsername(String username) {
+        String normalized = username == null ? "" : username.trim();
+        if (normalized.isEmpty()) {
+            return "anonimo";
+        }
+        return normalized.replaceAll("[^a-zA-Z0-9._-]", "_");
+    }
+
+    private static Path userSecureDirectory(String username) {
+        return SECURE_DIRECTORY.resolve(sanitizeUsername(username));
+    }
+
+    private static Path userPrivateKeyFile(String username) {
+        return userSecureDirectory(username).resolve("privada.enc");
+    }
+
+    private static Path userPublicKeyFile(String username) {
+        return userSecureDirectory(username).resolve("publica.key");
+    }
+
+    private void initializeCurrentUserPaths(String username) {
+        currentUserSecureDirectory = userSecureDirectory(username);
+    }
+
+    private static void purgeSecureDirectoryExcept(Path directoryToKeep) throws IOException {
+        Files.createDirectories(SECURE_DIRECTORY);
+        try (Stream<Path> entries = Files.list(SECURE_DIRECTORY)) {
+            for (Path entry : entries.toList()) {
+                if (directoryToKeep != null && entry.equals(directoryToKeep)) {
+                    continue;
+                }
+                deleteRecursively(entry);
+            }
+        }
+        if (directoryToKeep != null) {
+            Files.createDirectories(directoryToKeep);
+        }
+    }
+
+    private static void deleteRecursively(Path path) throws IOException {
+        if (!Files.exists(path)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(path)) {
+            walk.sorted(Comparator.reverseOrder())
+                    .forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (IOException e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
+        } catch (RuntimeException e) {
+            if (e.getCause() instanceof IOException ioException) {
+                throw ioException;
+            }
+            throw e;
+        }
     }
 
     private static JsonObject getJson(String path, String token) throws Exception {

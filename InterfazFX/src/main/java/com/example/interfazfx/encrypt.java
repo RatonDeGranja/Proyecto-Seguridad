@@ -15,6 +15,11 @@ public class encrypt {
     private static final String ALGORITHM = "AES/GCM/NoPadding";
 
     public static byte[] encryptFlow(File archivoOriginal, PublicKey clavePublicaUsuario) throws Exception {
+        File carpeta = new File(System.getProperty("user.home"), "CarpetaSegura");
+        return encryptFlow(archivoOriginal, clavePublicaUsuario, carpeta);
+    }
+
+    public static byte[] encryptFlow(File archivoOriginal, PublicKey clavePublicaUsuario, File carpetaDestino) throws Exception {
         KeyGenerator keyGenerator = KeyGenerator.getInstance("AES");
         keyGenerator.init(128);
         SecretKey key = keyGenerator.generateKey();
@@ -23,12 +28,14 @@ public class encrypt {
         new SecureRandom().nextBytes(ivBytes);
         GCMParameterSpec iv = new GCMParameterSpec(128, ivBytes);
 
-        File carpeta = new File(System.getProperty("user.home"), "CarpetaSegura");
-        if (!carpeta.exists()) {
-            carpeta.mkdirs();
+        if (carpetaDestino == null) {
+            throw new IllegalArgumentException("El directorio de salida no puede ser nulo.");
+        }
+        if (!carpetaDestino.exists()) {
+            carpetaDestino.mkdirs();
         }
 
-        File archivoCifrado = new File(carpeta, archivoOriginal.getName() + ".enc");
+        File archivoCifrado = new File(carpetaDestino, archivoOriginal.getName() + ".enc");
         encryptFile(ALGORITHM, archivoOriginal, archivoCifrado, key, iv, ivBytes);
 
         Cipher wrapCipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
