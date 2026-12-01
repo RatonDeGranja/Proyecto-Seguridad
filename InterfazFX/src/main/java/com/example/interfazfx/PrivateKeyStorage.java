@@ -27,6 +27,17 @@ final class PrivateKeyStorage {
 
     static void save(PrivateKey privateKey, char[] password, Path path)
             throws GeneralSecurityException, IOException {
+        byte[] protectedKey = encryptPrivateKey(privateKey, password);
+        Path parent = path.toAbsolutePath().getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Files.write(path, protectedKey);
+        Arrays.fill(protectedKey, (byte) 0);
+    }
+
+    static byte[] encryptPrivateKey(PrivateKey privateKey, char[] password)
+            throws GeneralSecurityException {
         byte[] salt = new byte[SALT_SIZE];
         byte[] iv = new byte[IV_SIZE];
         SecureRandom random = new SecureRandom();
@@ -43,19 +54,24 @@ final class PrivateKeyStorage {
             Arrays.fill(encodedKey, (byte) 0);
         }
 
-        ByteBuffer output = ByteBuffer.allocate(salt.length + iv.length + ciphertext.length);
-        output.put(salt).put(iv).put(ciphertext);
-        Path parent = path.toAbsolutePath().getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
+        try {
+            ByteBuffer output = ByteBuffer.allocate(salt.length + iv.length + ciphertext.length);
+            output.put(salt).put(iv).put(ciphertext);
+            return output.array();
+        } finally {
+            Arrays.fill(ciphertext, (byte) 0);
+            Arrays.fill(salt, (byte) 0);
+            Arrays.fill(iv, (byte) 0);
         }
-        Files.write(path, output.array());
-        Arrays.fill(ciphertext, (byte) 0);
     }
 
     static PrivateKey load(char[] password, Path path)
             throws GeneralSecurityException, IOException {
-        byte[] content = Files.readAllBytes(path);
+        return decryptPrivateKey(Files.readAllBytes(path), password);
+    }
+
+    static PrivateKey decryptPrivateKey(byte[] content, char[] password)
+            throws GeneralSecurityException {
         if (content.length <= SALT_SIZE + IV_SIZE) {
             throw new GeneralSecurityException("El archivo de clave privada está incompleto.");
         }

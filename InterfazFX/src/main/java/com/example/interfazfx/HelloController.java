@@ -14,25 +14,36 @@ import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
 import javafx.scene.control.TextField;
 import javafx.scene.layout.VBox;
+import javafx.stage.FileChooser;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyFactory;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
+import javax.crypto.Cipher;
+import javax.crypto.SecretKey;
 
 public class HelloController {
-    private static final URI SERVER_URI = URI.create("http://localhost:8000");
+    private static final URI SERVER_URI = URI.create("http://localhost:8080/");
     private static final Path SECURE_DIRECTORY =
             Path.of(System.getProperty("user.home"), "CarpetaSegura");
     private static final Path PRIVATE_KEY_FILE = SECURE_DIRECTORY.resolve("privada.enc");
@@ -51,9 +62,18 @@ public class HelloController {
     @FXML private Button loginButton;
     @FXML private Label statusLabel;
     @FXML private ListView<String> uploadedFilesList;
+    @FXML private Label selectedFileLabel;
+    @FXML private TextField shareWithField;
+    @FXML private Button chooseFileButton;
+    @FXML private Button encryptUploadButton;
+    @FXML private Button decryptButton;
+    @FXML private Button shareButton;
 
     private String jwtToken;
     private PrivateKey privateKey;
+    private PublicKey publicKey;
+    private File localFileToUpload;
+    private final List<UploadedFileItem> uploadedFiles = new ArrayList<>();
 
     @FXML
     private void initialize() {
@@ -91,7 +111,7 @@ public class HelloController {
             protected AuthResult call() throws Exception {
                 if (registering) {
                     register(username, accessPassword, dataPassword);
-                    return new AuthResult(true, null, List.of(), null, null);
+                    return new AuthResult(true, null, List.of(), null, null, null);
                 }
                 return login(username, accessPassword, dataPassword);
             }
@@ -107,7 +127,12 @@ public class HelloController {
 
             jwtToken = result.token;
             privateKey = result.privateKey;
-            uploadedFilesList.getItems().setAll(result.uploadedFiles);
+            publicKey = result.publicKey;
+            localFileToUpload = null;
+            selectedFileLabel.setText("Ningún archivo seleccionado.");
+            uploadedFiles.clear();
+            uploadedFiles.addAll(result.uploadedFiles);
+            refreshUploadedFilesList();
             authenticationPane.setVisible(false);
             authenticationPane.setManaged(false);
             sessionPane.setVisible(true);
@@ -133,54 +158,91 @@ public class HelloController {
         generator.initialize(2048);
         KeyPair keyPair = generator.generateKeyPair();
 
-        post("/registrar", username, accessPassword);
+        byte[] encryptedPrivateKey = PrivateKeyStorage.encryptPrivateKey(keyPair.getPrivate(), dataPassword);
+        String encryptedPrivateKeyB64 = Base64.getEncoder().encodeToString(encryptedPrivateKey);
+        Arrays.fill(encryptedPrivateKey, (byte) 0);
 
-        PrivateKeyStorage.save(keyPair.getPrivate(), dataPassword, PRIVATE_KEY_FILE);
+        String publicKeyB64 = Base64.getEncoder().encodeToString(keyPair.getPublic().getEncoded());
+
+        JsonObject body = new JsonObject();
+        body.addProperty("username", username);
+        body.addProperty("password_login", accessPassword);
+        body.addProperty("clave_publica_rsa", publicKeyB64);
+        body.addProperty("clave_privada_cifrada", encryptedPrivateKeyB64);
+
+        postJson("registrar", body, null);
+
         Files.createDirectories(SECURE_DIRECTORY);
+        PrivateKeyStorage.save(keyPair.getPrivate(), dataPassword, PRIVATE_KEY_FILE);
         Files.write(PUBLIC_KEY_FILE, keyPair.getPublic().getEncoded());
     }
 
     private static AuthResult login(String username, String accessPassword, char[] dataPassword)
             throws Exception {
-        JsonObject response = parseObject(post("/login", username, accessPassword));
+        JsonObject body = new JsonObject();
+        body.addProperty("username", username);
+        body.addProperty("password_login", accessPassword);
+        JsonObject response = postJson("login", body, null);
+
         String token = firstString(response, "token", "access_token");
         if (token == null || token.isBlank()) {
             throw new IOException("La respuesta de /login no contiene un token JWT.");
         }
 
-        List<String> uploadedFiles = extractUploadedFiles(response);
+        PublicKey sessionPublicKey = decodePublicKey(firstString(response, "k_pub", "clave_publica_rsa"));
+        List<UploadedFileItem> uploadedFiles = extractUploadedFiles(response);
+
+        String encryptedPrivateKeyB64 = firstString(response, "k_priv_cifrada", "clave_privada_cifrada");
         PrivateKey localPrivateKey = null;
         String localKeyMessage = null;
+
         if (Files.exists(PRIVATE_KEY_FILE)) {
             try {
                 localPrivateKey = PrivateKeyStorage.load(dataPassword, PRIVATE_KEY_FILE);
             } catch (GeneralSecurityException | IOException e) {
                 localKeyMessage = "no se pudo desbloquear la clave privada local: " + e.getMessage();
             }
-        } else {
-            localKeyMessage = "no hay una clave privada local registrada en este dispositivo.";
         }
 
-        return new AuthResult(false, token, uploadedFiles, localPrivateKey, localKeyMessage);
+        if (localPrivateKey == null && encryptedPrivateKeyB64 != null && !encryptedPrivateKeyB64.isBlank()) {
+            try {
+                byte[] encryptedPrivate = Base64.getDecoder().decode(encryptedPrivateKeyB64);
+                localPrivateKey = PrivateKeyStorage.decryptPrivateKey(encryptedPrivate, dataPassword);
+                Files.createDirectories(SECURE_DIRECTORY);
+                Files.write(PUBLIC_KEY_FILE, sessionPublicKey.getEncoded());
+                Files.write(PRIVATE_KEY_FILE, Base64.getDecoder().decode(encryptedPrivateKeyB64));
+                localKeyMessage = "clave privada recuperada desde el servidor.";
+            } catch (Exception e) {
+                localKeyMessage = "no se pudo desbloquear la clave privada del servidor: " + e.getMessage();
+            }
+        }
+
+        if (localPrivateKey == null && (encryptedPrivateKeyB64 == null || encryptedPrivateKeyB64.isBlank())) {
+            localKeyMessage = "no hay clave privada disponible en este dispositivo ni en servidor.";
+        }
+
+        return new AuthResult(false, token, uploadedFiles, localPrivateKey, sessionPublicKey, localKeyMessage);
     }
 
-    private static String post(String path, String username, String accessPassword) throws Exception {
-        JsonObject body = new JsonObject();
-        body.addProperty("username", username);
-        body.addProperty("password", accessPassword);
-
-        HttpRequest request = HttpRequest.newBuilder(SERVER_URI.resolve(path))
+    private static JsonObject postJson(String path, JsonObject body, String token) throws Exception {
+        HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(resolvePath(path))
                 .timeout(Duration.ofSeconds(20))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)))
-                .build();
+                ;
+
+        if (token != null && !token.isBlank()) {
+            requestBuilder.header("Authorization", "Bearer " + token);
+        }
+
+        HttpRequest request = requestBuilder.build();
         HttpResponse<String> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             String message = responseMessage(response.body());
             throw new IOException("El servidor respondió HTTP " + response.statusCode()
                     + (message.isBlank() ? "." : ": " + message));
         }
-        return response.body();
+        return parseObject(response.body());
     }
 
     private static JsonObject parseObject(String json) throws IOException {
@@ -195,8 +257,9 @@ public class HelloController {
         throw new IOException("El servidor devolvió una respuesta JSON con formato inesperado.");
     }
 
-    private static List<String> extractUploadedFiles(JsonObject response) throws IOException {
-        JsonElement filesElement = response.get("archivos_subidos");
+    private static List<UploadedFileItem> extractUploadedFiles(JsonObject response) throws IOException {
+        JsonObject userData = response.getAsJsonObject("datos_usuario");
+        JsonElement filesElement = userData == null ? null : userData.get("archivos_subidos");
         if (filesElement == null || filesElement.isJsonNull()) {
             return List.of();
         }
@@ -204,20 +267,21 @@ public class HelloController {
             throw new IOException("El campo archivos_subidos no es un array.");
         }
 
-        List<String> fileNames = new ArrayList<>();
+        List<UploadedFileItem> filesList = new ArrayList<>();
         JsonArray files = filesElement.getAsJsonArray();
         for (JsonElement file : files) {
-            String name = null;
-            if (file.isJsonPrimitive() && file.getAsJsonPrimitive().isString()) {
-                name = file.getAsString();
-            } else if (file.isJsonObject()) {
-                name = firstString(file.getAsJsonObject(), "nombre", "name");
-            }
-            if (name != null && !name.isBlank()) {
-                fileNames.add(name);
+            if (file.isJsonObject()) {
+                JsonObject item = file.getAsJsonObject();
+                JsonElement idEl = item.get("id_archivo");
+                String name = firstString(item, "nombre_archivo", "nombre", "name");
+                String fecha = firstString(item, "fecha_subida");
+                if (idEl != null && idEl.isJsonPrimitive() && idEl.getAsJsonPrimitive().isNumber()
+                        && name != null && !name.isBlank()) {
+                    filesList.add(new UploadedFileItem(idEl.getAsInt(), name, fecha));
+                }
             }
         }
-        return fileNames;
+        return filesList;
     }
 
     private static String firstString(JsonObject object, String... names) {
@@ -247,12 +311,201 @@ public class HelloController {
     private void onLogout() {
         jwtToken = null;
         privateKey = null;
+        publicKey = null;
+        localFileToUpload = null;
+        selectedFileLabel.setText("Ningún archivo seleccionado.");
+        shareWithField.clear();
+        uploadedFiles.clear();
         uploadedFilesList.getItems().clear();
         usernameField.clear();
         accessPasswordField.clear();
         dataPasswordField.clear();
         showAuthenticationPane();
         statusLabel.setText("Sesión cerrada.");
+    }
+
+    @FXML
+    private void onChooseFile() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Seleccionar archivo multimedia");
+        File selected = chooser.showOpenDialog(statusLabel.getScene().getWindow());
+        if (selected == null) {
+            return;
+        }
+        localFileToUpload = selected;
+        selectedFileLabel.setText(selected.getAbsolutePath());
+    }
+
+    @FXML
+    private void onEncryptAndUpload() {
+        if (jwtToken == null || jwtToken.isBlank()) {
+            statusLabel.setText("Debes iniciar sesión antes de subir archivos.");
+            return;
+        }
+        if (localFileToUpload == null) {
+            statusLabel.setText("Selecciona un archivo para cifrar y subir.");
+            return;
+        }
+        if (publicKey == null) {
+            statusLabel.setText("No hay clave pública de sesión disponible.");
+            return;
+        }
+
+        setSessionBusy(true);
+        statusLabel.setText("Cifrando y subiendo archivo...");
+
+        Task<UploadedFileItem> task = new Task<>() {
+            @Override
+            protected UploadedFileItem call() throws Exception {
+                byte[] wrappedKey = encrypt.encryptFlow(localFileToUpload, publicKey);
+                String wrappedKeyB64 = Base64.getEncoder().encodeToString(wrappedKey);
+                Arrays.fill(wrappedKey, (byte) 0);
+
+                File encryptedFile = SECURE_DIRECTORY.resolve(localFileToUpload.getName() + ".enc").toFile();
+                JsonObject response = uploadEncryptedFile(encryptedFile, wrappedKeyB64, jwtToken);
+
+                JsonElement idEl = response.get("id_archivo");
+                String name = firstString(response, "nombre_archivo");
+                if (idEl == null || !idEl.isJsonPrimitive() || !idEl.getAsJsonPrimitive().isNumber()
+                        || name == null || name.isBlank()) {
+                    throw new IOException("Respuesta inesperada al subir el archivo.");
+                }
+                return new UploadedFileItem(idEl.getAsInt(), name, null);
+            }
+        };
+
+        task.setOnSucceeded(event -> {
+            setSessionBusy(false);
+            UploadedFileItem added = task.getValue();
+            uploadedFiles.add(0, added);
+            refreshUploadedFilesList();
+            statusLabel.setText("Archivo cifrado y subido correctamente.");
+        });
+        task.setOnFailed(event -> {
+            setSessionBusy(false);
+            Throwable error = task.getException();
+            statusLabel.setText("Error al subir: " + (error == null ? "operación fallida" : error.getMessage()));
+        });
+        Thread worker = new Thread(task, "encrypt-upload-request");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @FXML
+    private void onDecryptSelected() {
+        UploadedFileItem selected = selectedUploadedFile();
+        if (selected == null) {
+            statusLabel.setText("Selecciona un archivo de la lista para descifrar.");
+            return;
+        }
+        if (privateKey == null) {
+            statusLabel.setText("No hay clave privada desbloqueada en esta sesión.");
+            return;
+        }
+
+        setSessionBusy(true);
+        statusLabel.setText("Descargando y descifrando archivo...");
+
+        Task<File> task = new Task<>() {
+            @Override
+            protected File call() throws Exception {
+                JsonObject downloadInfo = getJson("bajar/" + selected.idArchivo, jwtToken);
+                String downloadUrl = firstString(downloadInfo, "ruta_descarga");
+                String wrappedKey = firstString(downloadInfo, "clave_aes_envuelta");
+                if (downloadUrl == null || wrappedKey == null) {
+                    throw new IOException("Respuesta inválida de /bajar: faltan ruta o clave.");
+                }
+
+                Files.createDirectories(SECURE_DIRECTORY);
+                String encryptedName = selected.nombreArchivo.endsWith(".enc")
+                        ? selected.nombreArchivo
+                        : selected.nombreArchivo + ".enc";
+                Path encryptedPath = SECURE_DIRECTORY.resolve(encryptedName);
+                downloadBinary(downloadUrl, encryptedPath, jwtToken);
+
+                String outputName = selected.nombreArchivo.endsWith(".enc")
+                        ? selected.nombreArchivo.substring(0, selected.nombreArchivo.length() - 4)
+                        : "descifrado_" + selected.nombreArchivo;
+                File outputFile = SECURE_DIRECTORY.resolve(outputName).toFile();
+
+                return decrypt.decryptFlow(encryptedPath.toFile(), wrappedKey, privateKey, outputFile);
+            }
+        };
+
+        task.setOnSucceeded(event -> {
+            setSessionBusy(false);
+            File output = task.getValue();
+            statusLabel.setText("Archivo descifrado en: " + output.getAbsolutePath());
+        });
+        task.setOnFailed(event -> {
+            setSessionBusy(false);
+            Throwable error = task.getException();
+            statusLabel.setText("Error al descifrar: " + (error == null ? "operación fallida" : error.getMessage()));
+        });
+        Thread worker = new Thread(task, "decrypt-selected-request");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @FXML
+    private void onShareSelected() {
+        UploadedFileItem selected = selectedUploadedFile();
+        String destinationUser = shareWithField.getText().trim();
+
+        if (selected == null) {
+            statusLabel.setText("Selecciona un archivo de la lista para compartir.");
+            return;
+        }
+        if (destinationUser.isEmpty()) {
+            statusLabel.setText("Introduce el usuario destino.");
+            return;
+        }
+        if (privateKey == null) {
+            statusLabel.setText("No hay clave privada desbloqueada para compartir.");
+            return;
+        }
+
+        setSessionBusy(true);
+        statusLabel.setText("Compartiendo archivo...");
+
+        Task<Void> task = new Task<>() {
+            @Override
+            protected Void call() throws Exception {
+                JsonObject downloadInfo = getJson("bajar/" + selected.idArchivo, jwtToken);
+                String wrappedKeyForMe = firstString(downloadInfo, "clave_aes_envuelta");
+                if (wrappedKeyForMe == null || wrappedKeyForMe.isBlank()) {
+                    throw new IOException("No se pudo obtener la clave envuelta del archivo.");
+                }
+
+                JsonObject recipientResponse = getJson(
+                        "usuarios/" + URLEncoder.encode(destinationUser, StandardCharsets.UTF_8) + "/clave_publica",
+                        jwtToken);
+                String recipientPubB64 = firstString(recipientResponse, "clave_publica_rsa");
+                PublicKey recipientPublicKey = decodePublicKey(recipientPubB64);
+
+                String rewrappedKey = rewrapAesKey(wrappedKeyForMe, privateKey, recipientPublicKey);
+
+                JsonObject body = new JsonObject();
+                body.addProperty("id_archivo", selected.idArchivo);
+                body.addProperty("username_destino", destinationUser);
+                body.addProperty("nueva_clave_aes_envuelta", rewrappedKey);
+                postJson("compartir", body, jwtToken);
+                return null;
+            }
+        };
+
+        task.setOnSucceeded(event -> {
+            setSessionBusy(false);
+            statusLabel.setText("Archivo compartido con " + destinationUser + ".");
+        });
+        task.setOnFailed(event -> {
+            setSessionBusy(false);
+            Throwable error = task.getException();
+            statusLabel.setText("Error al compartir: " + (error == null ? "operación fallida" : error.getMessage()));
+        });
+        Thread worker = new Thread(task, "share-selected-request");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private void showAuthenticationPane() {
@@ -267,19 +520,152 @@ public class HelloController {
         loginButton.setDisable(busy);
     }
 
+    private void setSessionBusy(boolean busy) {
+        chooseFileButton.setDisable(busy);
+        encryptUploadButton.setDisable(busy);
+        decryptButton.setDisable(busy);
+        shareButton.setDisable(busy);
+    }
+
+    private void refreshUploadedFilesList() {
+        List<String> display = new ArrayList<>();
+        for (UploadedFileItem item : uploadedFiles) {
+            display.add(item.fechaSubida == null || item.fechaSubida.isBlank()
+                    ? (item.idArchivo + " - " + item.nombreArchivo)
+                    : (item.idArchivo + " - " + item.nombreArchivo + " (" + item.fechaSubida + ")"));
+        }
+        uploadedFilesList.getItems().setAll(display);
+    }
+
+    private UploadedFileItem selectedUploadedFile() {
+        int index = uploadedFilesList.getSelectionModel().getSelectedIndex();
+        if (index < 0 || index >= uploadedFiles.size()) {
+            return null;
+        }
+        return uploadedFiles.get(index);
+    }
+
+    private static URI resolvePath(String path) {
+        String normalized = path.startsWith("/") ? path.substring(1) : path;
+        return SERVER_URI.resolve(normalized);
+    }
+
+    private static JsonObject getJson(String path, String token) throws Exception {
+        HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(resolvePath(path))
+                .timeout(Duration.ofSeconds(20))
+                .GET();
+        if (token != null && !token.isBlank()) {
+            requestBuilder.header("Authorization", "Bearer " + token);
+        }
+
+        HttpResponse<String> response = HTTP_CLIENT.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            String message = responseMessage(response.body());
+            throw new IOException("El servidor respondió HTTP " + response.statusCode()
+                    + (message.isBlank() ? "." : ": " + message));
+        }
+        return parseObject(response.body());
+    }
+
+    private static JsonObject uploadEncryptedFile(File encryptedFile, String wrappedKeyB64, String token) throws Exception {
+        String boundary = "----CySBoundary" + System.currentTimeMillis();
+        byte[] fileBytes = Files.readAllBytes(encryptedFile.toPath());
+
+        String keyPart = "--" + boundary + "\r\n"
+                + "Content-Disposition: form-data; name=\"clave_aes_envuelta\"\r\n\r\n"
+                + wrappedKeyB64 + "\r\n";
+        String fileHeader = "--" + boundary + "\r\n"
+                + "Content-Disposition: form-data; name=\"archivo_cifrado\"; filename=\""
+                + encryptedFile.getName() + "\"\r\n"
+                + "Content-Type: application/octet-stream\r\n\r\n";
+        String footer = "\r\n--" + boundary + "--\r\n";
+
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        body.write(keyPart.getBytes(StandardCharsets.UTF_8));
+        body.write(fileHeader.getBytes(StandardCharsets.UTF_8));
+        body.write(fileBytes);
+        body.write(footer.getBytes(StandardCharsets.UTF_8));
+
+        HttpRequest request = HttpRequest.newBuilder(resolvePath("subir"))
+                .timeout(Duration.ofSeconds(30))
+                .header("Authorization", "Bearer " + token)
+                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
+                .build();
+
+        HttpResponse<String> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            String message = responseMessage(response.body());
+            throw new IOException("Error en subida HTTP " + response.statusCode()
+                    + (message.isBlank() ? "." : ": " + message));
+        }
+        return parseObject(response.body());
+    }
+
+    private static void downloadBinary(String url, Path outputPath, String token) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(30))
+                .GET();
+        if (token != null && !token.isBlank()) {
+            builder.header("Authorization", "Bearer " + token);
+        }
+
+        HttpResponse<byte[]> response = HTTP_CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw new IOException("No se pudo descargar el archivo cifrado. HTTP " + response.statusCode());
+        }
+        Files.write(outputPath, response.body());
+    }
+
+    private static PublicKey decodePublicKey(String publicKeyB64) throws Exception {
+        if (publicKeyB64 == null || publicKeyB64.isBlank()) {
+            throw new IOException("No se recibió la clave pública del usuario.");
+        }
+        byte[] keyBytes = Base64.getDecoder().decode(publicKeyB64);
+        return KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(keyBytes));
+    }
+
+    private static String rewrapAesKey(String wrappedKeyForCurrentUserB64,
+                                       PrivateKey currentUserPrivateKey,
+                                       PublicKey destinationPublicKey) throws Exception {
+        byte[] wrapped = Base64.getDecoder().decode(wrappedKeyForCurrentUserB64);
+        Cipher unwrapCipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        unwrapCipher.init(Cipher.UNWRAP_MODE, currentUserPrivateKey);
+        SecretKey aesKey = (SecretKey) unwrapCipher.unwrap(wrapped, "AES", Cipher.SECRET_KEY);
+
+        Cipher wrapCipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        wrapCipher.init(Cipher.WRAP_MODE, destinationPublicKey);
+        byte[] rewrapped = wrapCipher.wrap(aesKey);
+        return Base64.getEncoder().encodeToString(rewrapped);
+    }
+
+    private static final class UploadedFileItem {
+        private final int idArchivo;
+        private final String nombreArchivo;
+        private final String fechaSubida;
+
+        private UploadedFileItem(int idArchivo, String nombreArchivo, String fechaSubida) {
+            this.idArchivo = idArchivo;
+            this.nombreArchivo = nombreArchivo;
+            this.fechaSubida = fechaSubida;
+        }
+    }
+
     private static final class AuthResult {
         private final boolean registered;
         private final String token;
-        private final List<String> uploadedFiles;
+        private final List<UploadedFileItem> uploadedFiles;
         private final PrivateKey privateKey;
+        private final PublicKey publicKey;
         private final String localKeyMessage;
 
-        private AuthResult(boolean registered, String token, List<String> uploadedFiles,
-                           PrivateKey privateKey, String localKeyMessage) {
+        private AuthResult(boolean registered, String token, List<UploadedFileItem> uploadedFiles,
+                           PrivateKey privateKey, PublicKey publicKey, String localKeyMessage) {
             this.registered = registered;
             this.token = token;
             this.uploadedFiles = uploadedFiles;
             this.privateKey = privateKey;
+            this.publicKey = publicKey;
             this.localKeyMessage = localKeyMessage;
         }
     }
